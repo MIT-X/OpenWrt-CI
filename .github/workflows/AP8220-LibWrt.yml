@@ -1,0 +1,198 @@
+name: AP8220-LibWrt
+
+on:
+  workflow_dispatch:
+#  schedule:
+#    - cron: '0 0 1 * *'
+
+env:
+  REPO_URL: https://github.com/MIT-X/LibWrt
+  REPO_BRANCH: 25.12-nss
+  CONFIG_FILE: Config/AP8220-LibWrt.config
+  DIY_SH: Scripts/settings.sh
+  UPLOAD_FIRMWARE: true
+  UPLOAD_RELEASE: true
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+    
+    - name: 检查项目分支
+      uses: actions/checkout@main
+     
+    - name: 清理磁盘空间
+      uses: jlumbroso/free-disk-space@main
+      with:
+        preinstalled-runtimes: true   
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: true
+        swap-storage: true
+      
+    - name: 查看硬件信息
+      run: |
+        echo "硬件信息"
+        echo ""
+        echo "--------------------------CPU信息--------------------------"
+        echo "CPU核心数量: $(nproc)"
+        echo "CPU型号信息: $(grep -m1 'model name' /proc/cpuinfo | awk -F: '{print $2}' | sed 's/^ //')"
+        echo ""
+        echo "--------------------------内存信息--------------------------"
+        free -h | awk 'NR==1 || NR==2'
+        echo ""
+        echo "--------------------------硬盘信息--------------------------"
+        df -hT / | awk 'NR==1 || /\/dev\/root/'
+        echo ""
+        echo "--------------------------系统信息--------------------------"
+        echo "系统版本: $(grep '^PRETTY_NAME=' /etc/os-release | cut -d'"' -f2)"
+
+    - name: 安装编译环境
+      env:
+        DEBIAN_FRONTEND: noninteractive
+      run: |
+        sudo bash -c 'bash <(curl -s https://build-scripts.immortalwrt.org/init_build_environment.sh)'
+
+    - name: 克隆固件源码
+      run: |
+        df -hT $PWD
+        git clone --depth 1 $REPO_URL -b $REPO_BRANCH openwrt
+       
+    - name: 配置软件源码
+      working-directory: openwrt
+      run: |
+        sed -i '/mypackages/d' feeds.conf.default
+        sed -i '1i src-git mypackages https://github.com/MIT-X/mypackages.git' feeds.conf.default
+        ./scripts/feeds update -a
+        ./scripts/feeds install -a
+
+    - name: 加载个人设置
+      run: |
+        if [ -d files ]; then
+          mkdir -p openwrt/files
+          cp -rf files/* openwrt/files/
+        fi
+        if [ -e "$CONFIG_FILE" ]; then mv "$CONFIG_FILE" openwrt/.config; fi
+        chmod +x "$DIY_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_SH"
+
+    - name: 下载固件dL库
+      id: package
+      run: |
+        cd openwrt
+        make defconfig
+        make download -j8
+        find dl -size -1024c -exec ls -l {} \;
+        find dl -size -1024c -exec rm -f {} \;
+
+    - name: 正在编译固件
+      id: compile
+      run: |
+        cd openwrt
+        echo -e "$(nproc) thread compile"
+        make -j$(nproc) || make -j1 || make -j1 V=s
+        echo "status=success" >> $GITHUB_OUTPUT
+        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
+        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
+        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        echo "FILE_TIME=$(date "+%Y年%m月%d日")" >> $GITHUB_ENV
+        echo "TAG_TIME=$(date +"%Y.%m.%d-%H%M%S")" >> $GITHUB_ENV
+
+    - name: 查看磁盘用量
+      if: (!cancelled())
+      run: |
+        echo "===== 根分区用量 ====="
+        df -hT / | awk 'NR==1 || /\/dev\/root/'
+        echo ""
+        echo "===== 根分区剩余空间 ====="
+        df -h / | awk 'NR==2{printf "总量 %s，已用 %s，剩余 %s（使用率 %s）\n", $2, $3, $4, $5}'
+
+    - name: 打包整理固件
+      id: organize
+      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
+      run: |
+        cd openwrt/bin/targets/*/*
+        rm -rf packages && mkdir packages
+        find -name "*esxi-flat.vmdk*" | xargs -i mv -f {} packages
+        find -name "*kernel.bin*" | xargs -i mv -f {} packages
+        find -name "*rootfs*" | xargs -i mv -f {} packages
+        find -name "*.manifest*" | xargs -i mv -f {} packages
+        find -name "*vmlinuz*" | xargs -i mv -f {} packages
+        find -name "*itb*" | xargs -i mv -f {} packages
+        find -name "*esxi.vmdk*" | xargs -i mv -f {} packages
+        find -name "*buildinfo*" | xargs -i mv -f {} packages
+        find -name "*json*" | xargs -i mv -f {} packages
+        find -name "*sha256sums*" | xargs -i mv -f {} packages
+        rm -rf packages
+        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
+        echo "status=success" >> $GITHUB_OUTPUT
+
+    - name: 获取内核版本
+      id: kernel
+      working-directory: openwrt
+      run: |
+        KERNEL_VERSION=""
+        # 首选：直接读取编译产物，最精确，包含完整三段版本号
+        KERNEL_RELEASE_FILE=$(ls build_dir/target-*/linux-*/linux-*/include/config/kernel.release 2>/dev/null | head -1)
+        if [ -n "$KERNEL_RELEASE_FILE" ]; then
+          KERNEL_VERSION=$(cat "$KERNEL_RELEASE_FILE")
+        fi
+        # 兜底 1：从 .config 解析（通常只能拿到主.次版本）
+        if [ -z "$KERNEL_VERSION" ]; then
+          KERNEL_VERSION=$(grep '^CONFIG_LINUX_' .config | head -1 | sed 's/^CONFIG_LINUX_//;s/=y//;s/_/./g')
+        fi
+        # 兜底 2：解析 kernel-version.mk（放在最后，仅作参考）
+        if [ -z "$KERNEL_VERSION" ] && [ -f "include/kernel-version.mk" ]; then
+          KERNEL_VERSION=$(grep -m1 '^LINUX_VERSION-' include/kernel-version.mk | awk -F' = ' '{gsub(/\./,"",$2); print $1"-"$2}' | sed 's/LINUX_VERSION-//')
+        fi
+        echo "KERNEL_VERSION=$KERNEL_VERSION" >> $GITHUB_OUTPUT
+        echo "检测到内核版本: $KERNEL_VERSION"
+
+    - name: 打包上传固件
+      uses: actions/upload-artifact@main
+      if: steps.organize.outputs.status == 'success' && !cancelled()
+      with:
+        name: immortalwrt${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+        path: ${{ env.FIRMWARE }}
+
+    - name: 创建发布标签
+      id: tag
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      run: |
+        echo "release_tag=${{ env.TAG_TIME }}" >> $GITHUB_OUTPUT
+        touch release.txt
+        echo "源码：https://github.com/MIT-X/LibWrt" >> release.txt
+        echo "分支：25.12-nss" >> release.txt
+        echo "内核：${{ steps.kernel.outputs.KERNEL_VERSION }}" >> release.txt
+        echo "插件：PassWall2" >> release.txt
+        echo "status=success" >> $GITHUB_OUTPUT
+
+    - name: 发布新版固件
+      uses: softprops/action-gh-release@master
+      if: steps.tag.outputs.status == 'success' && !cancelled()
+      env:
+        GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+      with:
+        name: ${{ env.FILE_TIME }} -AP8220-LibWrt
+        tag_name: ${{ steps.tag.outputs.release_tag }}
+        body_path: release.txt
+        files: ${{ env.FIRMWARE }}/* 
+
+    - name: 清理编译流程
+      uses: Mattraks/delete-workflow-runs@main
+      with:
+        retain_days: 20
+        keep_minimum_runs: 10
+
+    - name: 删除旧版固件
+      uses: ui86/delete-older-releases@v1
+      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      with:
+        keep_latest: 10
+        delete_tags: true
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
