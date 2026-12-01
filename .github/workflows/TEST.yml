@@ -18,7 +18,7 @@ jobs:
 
     steps:
     
-    - name: 检查项目分支
+    - name: 检查项目代码
       uses: actions/checkout@main
           
     - name: 清理磁盘空间
