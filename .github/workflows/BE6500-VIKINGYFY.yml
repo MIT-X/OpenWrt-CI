@@ -16,7 +16,7 @@ env:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
 
     steps:
     
@@ -102,13 +102,10 @@ jobs:
         echo "FILE_TIME=$(date "+%Y年%m月%d日")" >> $GITHUB_ENV
         echo "TAG_TIME=$(date +"%Y.%m.%d-%H%M%S")" >> $GITHUB_ENV
 
-    - name: 查看磁盘用量
+    - name: 查看磁盘信息
       if: (!cancelled())
       run: |
-        echo "===== 根分区用量 ====="
-        df -hT / | awk 'NR==1 || /\/dev\/root/'
-        echo ""
-        echo "===== 根分区剩余空间 ====="
+        echo "===== 查看磁盘信息 ====="
         df -h / | awk 'NR==2{printf "总量 %s，已用 %s，剩余 %s（使用率 %s）\n", $2, $3, $4, $5}'
 
     - name: 打包整理固件
